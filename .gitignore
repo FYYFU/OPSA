@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# uv / virtualenvs
+.venv/
+venvs/
+.cache/
+nemo_rl.egg-info/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Project outputs
+experiments/
+logs/
+wandb/
+checkpoints/
+tb_logs/
+tb_logs-*/
+*.log
+*.stdout
+stdout.log
+
+# HuggingFace / Ray caches
+.cache/huggingface/
+ray_results/
+
+# Local env files
+.env
+.env.local

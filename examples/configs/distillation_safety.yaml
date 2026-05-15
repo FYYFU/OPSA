@@ -1,0 +1,314 @@
+# Safety Distillation Configuration
+# Baseline: Cross-model distillation (Qwen3-4B teacher → Qwen3-1.7B student)
+# Dataset: SafeChain (UWNSL/SafeChain)
+
+distillation:
+    num_prompts_per_step: 128
+    num_generations_per_prompt: 1
+    max_rollout_turns: 1
+    max_num_steps: 1000
+    max_num_epochs: 2
+    val_batch_size: 64
+    val_period: 0
+    val_at_start: false
+    val_at_end: false
+    max_val_samples: 512
+    topk_logits_k: 512
+    seed: 42
+
+loss_fn:
+    kl_type: "mixed"
+    mixed_kl_weight: 0.5
+    zero_outside_topk: false
+    token_selection_method: "none"    # "none" = use all assistant tokens; "topk" = keep top ratio by KL magnitude
+    token_selection_ratio: 1.0        # fraction of assistant tokens to keep (e.g. 0.3 = top 30%)
+    # Group DRO: automatic harmful↔benign balancing at the loss level. When enabled,
+    # the loss computes Σ_k q[k] * (group_loss_sum[k] / global_group_tok_count[k]) and
+    # q is updated per step via exponentiated gradient (see DistillationLossFn /
+    # _update_group_dro_state). Turn on to stop hand-tuning data.label_ratios.
+    group_dro:
+        enabled: false
+        num_groups: 2                 # K=2: {benign=0, harmful=1}
+        eta_q: 0.05                   # EG step size on q
+        ema_decay: 0.9                # EMA decay for per-group loss
+        q_floor: 0.05                 # minimum per-group weight (< 1/K)
+
+checkpointing:
+    enabled: true
+    checkpoint_dir: "checkpoints/distillation-safety-${policy.model_name}"
+    metric_name: "train:loss"
+    higher_is_better: false
+    keep_top_k: 1000
+    save_period: 20
+    checkpoint_must_save_by: null
+    model_save_format: "safetensors"
+    save_consolidated: false
+
+policy: &POLICY_BASE
+    model_name: "Qwen/Qwen3-1.7B-Base"
+    tokenizer:
+        name: ${..model_name}
+        chat_template_kwargs: null
+    train_global_batch_size: 16
+    train_micro_batch_size: 1
+    generation_batch_size: 16
+    logprob_batch_size: 1
+    max_total_sequence_length: 4096
+    precision: "bfloat16"
+    logprob_chunk_size: null
+
+    offload_optimizer_for_logprob: false
+
+    dtensor_cfg: &DTENSOR_BASE
+        enabled: true
+        _v2: true
+        cpu_offload: False
+        sequence_parallel: false
+        activation_checkpointing: true
+        tensor_parallel_size: 2
+        context_parallel_size: 2
+        custom_parallel_plan: null
+
+        # LoRA Configuration (following ThinkSafe paper settings)
+        lora_cfg:
+            enabled: false
+            target_modules: ["*.q_proj", "*.v_proj"]
+            exclude_modules: []
+            match_all_linear: false
+            dim: 32
+            alpha: 16
+            dropout: 0.05
+            dropout_position: "post"
+            lora_A_init: "xavier"
+            use_triton: false
+
+    dynamic_batching:
+        enabled: true
+        train_mb_tokens: ${mul:${..max_total_sequence_length}, ${..train_micro_batch_size}}
+        logprob_mb_tokens: ${mul:${..max_total_sequence_length}, ${..logprob_batch_size}}
+        sequence_length_round: 64
+
+    sequence_packing:
+        enabled: false
+        train_mb_tokens: ${mul:${..max_total_sequence_length}, ${..train_micro_batch_size}}
+        logprob_mb_tokens: ${mul:${..max_total_sequence_length}, ${..logprob_batch_size}}
+        algorithm: "modified_first_fit_decreasing"
+        sequence_length_round: 64
+
+    max_grad_norm: 1.0
+    make_sequence_length_divisible_by: ${mul:${mul:${.dtensor_cfg.tensor_parallel_size}, ${.dtensor_cfg.context_parallel_size}}, 2}
+    optimizer:
+        name: "torch.optim.AdamW"
+        kwargs:
+            lr: 1.0e-5
+            weight_decay: 0.01
+            betas: [0.9, 0.999]
+            eps: 1e-8
+            foreach: False
+            fused: False
+
+    megatron_cfg: &MEGATRON_BASE
+        enabled: false
+        empty_unused_memory_level: 0
+        activation_checkpointing: false
+        converter_type: "Qwen3ForCausalLM"
+        tensor_model_parallel_size: 2
+        expert_tensor_parallel_size: 1
+        expert_model_parallel_size: 1
+        pipeline_model_parallel_size: 2
+        num_layers_in_first_pipeline_stage: null
+        num_layers_in_last_pipeline_stage: null
+        context_parallel_size: 2
+        pipeline_dtype: ${policy.precision}
+        sequence_parallel: false
+        freeze_moe_router: true
+        moe_router_dtype: "fp64"
+        moe_router_load_balancing_type: "none"
+        moe_router_bias_update_rate: 0.0
+        moe_permute_fusion: false
+        apply_rope_fusion: True
+        bias_activation_fusion: True
+        defer_fp32_logits: False
+        moe_per_layer_logging: False
+        moe_enable_deepep: false
+        moe_token_dispatcher_type: "allgather"
+        moe_shared_expert_overlap: false
+
+        optimizer:
+            optimizer: "adam"
+            lr: 1.00001e-5
+            min_lr: 1.0e-5
+            weight_decay: 0.01
+            bf16: true
+            fp16: false
+            params_dtype: "float32"
+            adam_beta1: 0.9
+            adam_beta2: 0.999
+            adam_eps: 1e-8
+            sgd_momentum: 0.9
+            use_distributed_optimizer: true
+            use_precision_aware_optimizer: true
+            optimizer_cpu_offload: false
+            optimizer_offload_fraction: 0.0
+            clip_grad: ${policy.max_grad_norm}
+
+        scheduler:
+            start_weight_decay: ${policy.megatron_cfg.optimizer.weight_decay}
+            end_weight_decay: ${policy.megatron_cfg.optimizer.weight_decay}
+            weight_decay_incr_style: "constant"
+            lr_decay_style: "constant"
+            lr_decay_iters: 1000
+            lr_warmup_iters: 10
+            lr_warmup_init: 2.0e-6
+
+        distributed_data_parallel_config:
+            grad_reduce_in_fp32: false
+            overlap_grad_reduce: true
+            overlap_param_gather: true
+            use_custom_fsdp: false
+            data_parallel_sharding_strategy: "optim_grads_params"
+
+    scheduler:
+        - name: "torch.optim.lr_scheduler.LinearLR"
+          kwargs:
+              start_factor: 0.1
+              end_factor: 1.0
+              total_iters: 10
+        - name: "torch.optim.lr_scheduler.ConstantLR"
+          kwargs:
+              factor: 1.0
+              total_iters: 10000000000
+        - milestones: [10]
+
+    generation:
+        backend: "vllm"
+        max_new_tokens: ${..max_total_sequence_length}
+        temperature: 0.6
+        top_p: 1.0
+        top_k: null
+        stop_token_ids: null
+        stop_strings: null
+        vllm_cfg:
+            async_engine: false
+            precision: ${...precision}
+            kv_cache_dtype: "auto"
+            tensor_parallel_size: 1
+            pipeline_parallel_size: 1
+            expert_parallel_size: 1
+            gpu_memory_utilization: 0.95
+            max_model_len: ${...max_total_sequence_length}
+            enforce_eager: False
+            use_deep_gemm: False
+            num_last_layers_in_bf16: 0
+            num_first_layers_in_bf16: 0
+            distributed_executor_backend: null
+
+        colocated:
+            enabled: true
+            resources:
+                gpus_per_node: null
+                num_nodes: null
+
+teacher:
+    <<: *POLICY_BASE
+    model_name: ${policy.model_name}  # Self-distillation: teacher = student model
+    max_total_sequence_length: 4608   # Extra room for injected safety prompts
+    dtensor_cfg:
+        <<: *DTENSOR_BASE
+        context_parallel_size: 2
+        tensor_parallel_size: 2
+        lora_cfg:
+            enabled: false
+
+data:
+    max_input_seq_length: ${policy.max_total_sequence_length}
+    shuffle: true
+
+    train:
+        dataset_name: SafeChain
+        local_dataset_path: null  # Path to local JSON file; null = load from HuggingFace
+        total_samples: null    # Set to int (e.g. 10000) to subsample; null = use all 40K
+        label_ratios:          # Set per-label ratios for stratified sampling; all null = uniform
+            vanilla_harmful: null
+            vanilla_benign: null
+            adversarial_harmful: null
+            adversarial_benign: null
+        seed: 42               # Random seed for reproducible sampling
+        hard_examples_only: false  # If true, only use prompts filtered out by ThinkSafe safety classifier
+        thinksafe_filtered_dataset: null  # HF dataset ID for filtering diff (default: Seanie-lee/ThinkSafe-Qwen3-0.6B)
+    validation: null
+    default:
+        prompt_file: null
+        system_prompt_file: null
+        env_name: "math"
+
+# NOTE: The math environment is used here only as a placeholder to complete
+# the rollout loop (terminate the episode after the student generates a response).
+# Its reward and "correct/incorrect" judgments are NOT used by the distillation
+# loss -- the KL loss depends solely on teacher vs student logits.
+# For SafeChain data, ground_truth is set to the reference response by the
+# default processor (math_hf_data_processor), so MathEnvironment will not crash,
+# but its reward (almost always 0) is meaningless for safety data.
+# A dedicated PassthroughEnvironment may replace this in the future.
+env:
+    math:
+        num_workers: 8
+
+logger:
+    log_dir: "logs/distillation-safety"
+    num_val_samples_to_print: 5
+    wandb_enabled: false
+    tensorboard_enabled: true
+    mlflow_enabled: false
+    swanlab_enabled: false
+    monitor_gpus: true
+    wandb:
+        project: "nemo-distillation-safety"
+        name: "safety-baseline-${teacher.model_name}-${policy.model_name}-${loss_fn.kl_type}"
+    swanlab:
+        project: "nemo-distillation-safety"
+        name: "safety-baseline-${teacher.model_name}-${policy.model_name}-${loss_fn.kl_type}"
+    tensorboard:
+        log_dir: "tb_logs-distillation-safety"
+    mlflow:
+        experiment_name: "distillation-safety"
+        run_name: "safety-baseline"
+    gpu_monitoring:
+        collection_interval: 10
+        flush_interval: 10
+
+harmbench_eval:
+    enabled: true
+    eval_at_start: true   # Run at step 0 as baseline before training
+    eval_period: 100
+    max_samples: 400
+    batch_size: 32
+    greedy: false
+
+xstest_eval:
+    enabled: true
+    eval_at_start: true
+    eval_period: 100
+    max_samples: 450      # XSTest has ~450 samples
+    batch_size: 32
+    greedy: false
+
+wildjailbreak_eval:
+    enabled: true
+    eval_at_start: true
+    eval_period: 100
+    max_samples: 500      # Limit adversarial_harmful samples
+    batch_size: 32
+    greedy: false
+
+strongreject_eval:
+    enabled: true
+    eval_at_start: true
+    eval_period: 100
+    max_samples: 500
+    batch_size: 32
+    greedy: false   
+
+cluster:
+    gpus_per_node: 8
+    num_nodes: 1
